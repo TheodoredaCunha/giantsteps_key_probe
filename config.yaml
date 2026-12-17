@@ -40,7 +40,7 @@ probe:
   learning_rate: 0.001
   weight_decay: 0.0001
   epochs: 100
-  batch_size: 32
+  batch_size: 64
   num_classes: 24
   label_offset: 0
   standardize: true         # Fit feature statistics on train only, as in your notebook
