@@ -2,10 +2,12 @@
 import csv
 from dataclasses import dataclass
 from pathlib import Path
-from collections import defaultdict
+from collections import Counter, defaultdict
 import random
 import pickle
 import warnings
+
+from sklearn.model_selection import train_test_split
 
 from .keys import KEYS, normalize_key
 
@@ -29,6 +31,33 @@ def canonical_id(name):
     return name
 
 
+def resolve_dataset_dirs(root, settings):
+    """Preserve explicit paths; recognize the notebook's two folder layouts."""
+    root = Path(root)
+    audio = root / settings["mtg_audio"]
+    keys = root / settings["mtg_keys"]
+    test_audio = root / settings["external_audio"]
+    test_keys = root / settings["external_keys"]
+    if not audio.is_dir() and settings["mtg_audio"] == "audio_pt":
+        parents = [root, root / "Giantsteps MTG", root / "GiantSteps MTG",
+                   root / "giantsteps_mtg", root / "giantsteps-mtg-key-dataset"]
+        candidates = [folder / name for folder in parents for name in ("audio_pt", "audio")]
+        audio = next((path for path in candidates if path.is_dir()), audio)
+    if not keys.is_dir() and settings["mtg_keys"] == "key":
+        candidates = [audio.parent / "key", audio.parent / "annotations" / "key",
+                      root / "annotations" / "key"]
+        keys = next((path for path in candidates if path.is_dir()), keys)
+    if not test_audio.is_dir() and settings["external_audio"] == "giantsteps_key":
+        candidates = [root / "GiantstepsKey", root / "GiantStepsKey", root / "GiantSteps Key",
+                      root / "giantsteps-key-dataset"]
+        test_audio = next((path for path in candidates if path.is_dir()), test_audio)
+    if not test_keys.is_dir() and settings["external_keys"] == "giantsteps_key/annotations/key":
+        candidates = [test_audio / "annotations" / "key", test_audio / "key",
+                      test_audio.parent / "annotations" / "key"]
+        test_keys = next((path for path in candidates if path.is_dir()), test_keys)
+    return audio, keys, test_audio, test_keys
+
+
 def discover_tracks(audio_dir, key_dir, source):
     audio_dir, key_dir = Path(audio_dir), Path(key_dir) if key_dir else None
     if not audio_dir.is_dir():
@@ -36,29 +65,46 @@ def discover_tracks(audio_dir, key_dir, source):
     files = sorted(p for p in audio_dir.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS)
     if not files:
         raise ValueError(f"No supported audio files in {audio_dir}")
+    # The notebook loads .pt waveform files. Keep raw audio as a fallback.
+    pt_files = [p for p in files if p.suffix.lower() == ".pt"]
+    ignored = [p for p in files if p.suffix.lower() != ".pt"] if pt_files else []
+    files = pt_files or files
+    if source == "mtg" and (key_dir is None or not key_dir.is_dir()):
+        raise FileNotFoundError(f"Missing MTG key annotation folder: {key_dir}")
     annotation_index = defaultdict(list)
     if key_dir and key_dir.is_dir():
         for path in sorted(key_dir.rglob("*.key")):
             annotation_index[canonical_id(path.name)].append(path)
-    tracks, excluded, seen = [], [], set()
+    tracks, seen = [], set()
+    excluded = [{"track": str(p.relative_to(audio_dir)), "source": source,
+                 "reason": "Raw audio ignored because waveform PT files are present"}
+                for p in ignored]
     for path in files:
         identity = canonical_id(path.name)
         raw_key = None
         candidates = annotation_index[identity]
         try:
-            if len(candidates) > 1:
-                raise ValueError("Multiple matching .key annotations")
-            if candidates:
-                raw_key = candidates[0].read_text(encoding="utf-8-sig")
-            elif path.suffix.lower() == ".pt":
-                # Notebook external-test tensors store key and track_id internally.
+            if source == "external" and path.suffix.lower() == ".pt":
+                # In the notebook, the test tensor itself carries the ground truth.
                 import torch
                 sample = torch.load(path, map_location="cpu", weights_only=True)
-                if isinstance(sample, dict):
-                    raw_key = sample.get("key")
-                    if sample.get("track_id") is not None:
-                        identity = canonical_id(sample["track_id"])
+                if not isinstance(sample, dict):
+                    raise ValueError("External PT must contain waveform, sr, key and optional track_id")
+                raw_key = sample.get("key")
+                if sample.get("track_id") is not None:
+                    identity = canonical_id(sample["track_id"])
                 del sample
+            else:
+                # MTG: match <filename>.key first, then normalized ID for raw audio.
+                exact = [candidate for candidate in candidates
+                         if candidate.name.lower() == f"{path.stem.lower()}.key"]
+                matches = exact or candidates
+                if len(matches) > 1:
+                    raise ValueError("Multiple matching .key annotations")
+                if matches:
+                    raw_key = matches[0].read_text(encoding="utf-8-sig")
+                else:
+                    raise ValueError("Missing corresponding .key annotation")
             key = normalize_key(raw_key)
             if key is None:
                 raise ValueError("Missing, ambiguous, or unsupported key label")
@@ -115,8 +161,23 @@ def partition_tracks(mtg, external, settings, seed):
         omitted = [{"track": t.track_id, "reason": "Recording also present in external test"}
                    for t in overlapping]
         mtg = [t for t in mtg if t not in overlapping]
-        parts = _split_classes(mtg, float(settings["external_valid_fraction"]), 0.0, seed)
-        parts["test"] = external
+        # Notebook: remove classes with fewer than two tracks, then sklearn
+        # train_test_split(test_size=0.2, random_state=42, stratify=y).
+        counts = Counter(t.label for t in mtg)
+        rare = [t for t in mtg if counts[t.label] < 2]
+        omitted.extend({"track": t.track_id, "reason": "MTG key has fewer than two tracks"}
+                       for t in rare)
+        mtg = sorted((t for t in mtg if counts[t.label] >= 2),
+                     key=lambda t: t.track_id)
+        if not mtg:
+            raise ValueError("No MTG tracks remain after rare-class filtering.")
+        # Stratify on normalized key strings, equivalent to the notebook's
+        # alphabetical LabelEncoder, while retaining the project's fixed 24 IDs.
+        train, valid = train_test_split(
+            mtg, test_size=float(settings["external_valid_fraction"]),
+            random_state=int(seed), stratify=[KEYS[t.label].lower() for t in mtg],
+        )
+        parts = {"train": train, "valid": valid, "test": external}
     elif mode == "mtg_holdout":
         fractions = [float(settings[k]) for k in ("train_fraction", "valid_fraction", "test_fraction")]
         if min(fractions) <= 0 or abs(sum(fractions)-1) > 1e-8:

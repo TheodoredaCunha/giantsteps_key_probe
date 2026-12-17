@@ -59,7 +59,7 @@ def extract_split(backbone, loader, split, config, device, cache_dir,
         fingerprint.append([str(track.path), track.track_id, track.label,
                             stat.st_size, stat.st_mtime_ns])
     identity = {
-        "schema": "giantsteps-track-mean-v1",
+        "schema": "giantsteps-track-mean-notebook-v2",
         "model": settings["model_id"], "subfolder": subfolder, "revision": revision,
         "tracks": fingerprint, "sample_rate": dataset.sample_rate,
         "pt_default_sample_rate": dataset.pt_default_sample_rate,

@@ -1,3 +1,4 @@
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -5,12 +6,24 @@ import unittest
 
 import numpy as np
 from src.keys import KEYS, normalize_key, relationship, weighted_accuracy
-from src.splits import discover_tracks, partition_tracks, save_manifest, Track
+from src.splits import discover_tracks, partition_tracks, save_manifest, Track, resolve_dataset_dirs
 from src.reporting import save_results
 from src.main import prepare_run_dir, save_summary, select_modes
 
 
 class KeysTest(unittest.TestCase):
+    def test_metric_library_call_contract(self):
+        import sys
+        from types import ModuleType
+        from unittest.mock import patch, Mock
+        module = ModuleType("mir_eval.key")
+        module.weighted_score = Mock(return_value=0.5)
+        with patch.dict(sys.modules, {"mir_eval.key": module}):
+            self.assertEqual(relationship(KEYS.index("C major"), KEYS.index("G major")),
+                             ("fifth", 0.5))
+            module.weighted_score.assert_called_once_with(
+                "c major", "g major", allow_descending_fifths=False)
+
     def test_normalization(self):
         self.assertEqual(len(KEYS), 24)
         self.assertEqual(normalize_key(" Db:MINOR\t0.8 "), "C# minor")
@@ -21,6 +34,7 @@ class KeysTest(unittest.TestCase):
             self.assertIsNone(normalize_key(value))
         self.assertEqual(len(set(KEYS)), 24)
 
+    @unittest.skipUnless(importlib.util.find_spec("mir_eval"), "Install mir_eval to validate weighted scoring.")
     def test_weighted_key_relationships(self):
         c = KEYS.index("C major")
         for name, relation, score in (("C major", "correct", 1.0),
@@ -29,8 +43,8 @@ class KeysTest(unittest.TestCase):
                                       ("A minor", "relative", 0.3),
                                       ("C minor", "parallel", 0.2),
                                       ("D major", "other", 0.0)):
-            self.assertEqual(relationship(c, KEYS.index(name)), (relation, score))
-        self.assertEqual(relationship(c, KEYS.index("F major"), False), ("other", 0.0))
+            self.assertEqual(relationship(c, KEYS.index(name), True), (relation, score))
+        self.assertEqual(relationship(c, KEYS.index("F major")), ("other", 0.0))
         self.assertAlmostEqual(weighted_accuracy([c,c], [c,KEYS.index("A minor")]), .65)
 
 
@@ -73,7 +87,64 @@ class SplitTest(unittest.TestCase):
             self.assertEqual(select_modes("with_chord_beat","both"),["audio","audio_projected"])
 
 
+    def test_notebook_label_sources(self):
+        import sys
+        from types import ModuleType
+        from unittest.mock import Mock, patch
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio, keys = root / "audio_pt", root / "key"
+            audio.mkdir(); keys.mkdir()
+            (audio / "111.pt").touch()
+            (audio / "111.wav").touch()
+            (keys / "111.key").write_text("D minor\t0.9")
+            fake = ModuleType("torch")
+            fake.load = Mock(return_value={"key":"Db major", "track_id":222})
+            with patch.dict(sys.modules, {"torch":fake}):
+                mtg, excluded = discover_tracks(audio,keys,"mtg")
+                self.assertEqual(mtg[0].label,KEYS.index("D minor"))
+                self.assertEqual(mtg[0].recording_id,"111")
+                fake.load.assert_not_called()
+                self.assertEqual(len(excluded),1)
+                external, _ = discover_tracks(audio,keys,"external")
+                self.assertEqual(external[0].label,KEYS.index("C# major"))
+                self.assertEqual(external[0].recording_id,"222")
+                fake.load.assert_called_once_with(audio/"111.pt",map_location="cpu",weights_only=True)
+
+    def test_notebook_external_split(self):
+        from sklearn.model_selection import train_test_split
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mtg_audio = root / "Giantsteps MTG" / "audio_pt"
+            mtg_keys = root / "Giantsteps MTG" / "key"
+            ext_audio = root / "GiantstepsKey"
+            for path in (mtg_audio, mtg_keys, ext_audio):
+                path.mkdir(parents=True, exist_ok=True)
+            settings = dict(mtg_audio="audio_pt", mtg_keys="key",
+                            external_audio="giantsteps_key",
+                            external_keys="giantsteps_key/annotations/key",
+                            split_mode="external", external_valid_fraction=.2)
+            a, k, e, _ = resolve_dataset_dirs(root, settings)
+            self.assertEqual((a,k,e),(mtg_audio,mtg_keys,ext_audio))
+            tracks = [Track(root/f"{i:04d}.pt", f"mtg/{i:04d}", i%3, str(i), "mtg")
+                      for i in range(60)]
+            # One rare key must be omitted before stratification.
+            tracks.append(Track(root/"rare.pt", "mtg/rare", 4, "rare", "mtg"))
+            external = [Track(root/"ext.pt", "external/ext", 1, "ext", "external")]
+            with self.assertWarns(UserWarning):
+                parts, omitted = partition_tracks(tracks, external, settings,42)
+            candidate = sorted(tracks[:-1],key=lambda row: row.track_id)
+            train, valid = train_test_split(candidate,test_size=.2,random_state=42,
+                                            stratify=[KEYS[row.label].lower() for row in candidate])
+            self.assertEqual(parts["train"],sorted(train,key=lambda row:row.track_id))
+            self.assertEqual(parts["valid"],sorted(valid,key=lambda row:row.track_id))
+            self.assertEqual(parts["test"],external)
+            self.assertEqual([len(parts["train"]),len(parts["valid"])],[48,12])
+            self.assertEqual(omitted,[{"track":"mtg/rare","reason":"MTG key has fewer than two tracks"}])
+
+
 class ReportTest(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("mir_eval"), "Install mir_eval to validate weighted reporting.")
     def test_24_key_report(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

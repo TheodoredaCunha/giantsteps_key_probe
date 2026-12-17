@@ -27,26 +27,22 @@ def normalize_key(raw):
     return f"{TONICS[tonic]} {'major' if mode in ('maj', 'major') else 'minor'}"
 
 
-def relationship(reference, estimate, allow_descending_fifths=True):
-    """Return relation and score using fixed numeric classes (major, then minor)."""
+def relationship(reference, estimate, allow_descending_fifths=False):
+    """Use the notebook's mir_eval weighted score and expose its relation."""
+    from mir_eval.key import weighted_score
+
     ref, est = int(reference), int(estimate)
-    if not (0 <= ref < 24 and 0 <= est < 24):
+    if not (0 <= ref < len(KEYS) and 0 <= est < len(KEYS)):
         raise ValueError("Key indices must be in [0, 23].")
-    rt, et = ref % 12, est % 12
-    rm, em = ref // 12, est // 12
-    interval = (et - rt) % 12
-    if ref == est:
-        return "correct", 1.0
-    if rm == em and (interval == 7 or (allow_descending_fifths and interval == 5)):
-        return "fifth", 0.5
-    if rm != em and ((rm == 0 and interval == 9) or (rm == 1 and interval == 3)):
-        return "relative", 0.3
-    if rm != em and interval == 0:
-        return "parallel", 0.2
-    return "other", 0.0
+    # Explicit flag prevents library-version defaults changing the protocol.
+    score = float(weighted_score(KEYS[ref].lower(), KEYS[est].lower(),
+                                 allow_descending_fifths=allow_descending_fifths))
+    relation = {1.0: "correct", 0.5: "fifth", 0.3: "relative",
+                0.2: "parallel", 0.0: "other"}[score]
+    return relation, score
 
 
-def weighted_accuracy(references, estimates, allow_descending_fifths=True):
+def weighted_accuracy(references, estimates, allow_descending_fifths=False):
     if len(references) != len(estimates) or not len(references):
         raise ValueError("Expected nonempty, aligned key sequences.")
     return float(np.mean([relationship(r, e, allow_descending_fifths)[1]

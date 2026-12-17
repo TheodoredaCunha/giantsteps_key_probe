@@ -56,9 +56,10 @@ def save_summary(run_dir, rows):
 def main():
     args = parse_args()
     import torch
+    from mir_eval.key import weighted_score  # Ensure the notebook metric is installed.
     from torch.utils.data import DataLoader
     from .dataset import GiantStepsDataset, collate_tracks, validate_audio
-    from .splits import discover_tracks, partition_tracks
+    from .splits import discover_tracks, partition_tracks, resolve_dataset_dirs
     from .keys import KEYS
     from .features import extract_split, build_features
     from .models import load_musicconrec
@@ -101,25 +102,22 @@ def main():
         raise ValueError("For the standard three experiments use --variant both --probe both. "
                          "A reconstruction-only model may not expose projected embeddings.")
 
-    mtg_audio = dataset_root / data["mtg_audio"]
-    mtg_keys = dataset_root / data["mtg_keys"]
-    # Convenient fallback for original raw-audio layout.
-    if not mtg_audio.is_dir() and data["mtg_audio"] == "audio_pt":
-        if (dataset_root / "audio").is_dir():
-            mtg_audio = dataset_root / "audio"
-    if not mtg_keys.is_dir() and data["mtg_keys"] == "key":
-        if (dataset_root / "annotations" / "key").is_dir():
-            mtg_keys = dataset_root / "annotations" / "key"
+    mtg_audio, mtg_keys, external_audio, external_keys = resolve_dataset_dirs(dataset_root, data)
+    print(f"MTG audio: {mtg_audio} | annotations: {mtg_keys}")
     mtg, excluded = discover_tracks(mtg_audio, mtg_keys, "mtg")
-    mtg, invalid = validate_audio(mtg, bool(data.get("skip_unreadable", True)),
-                                  data["pt_default_sample_rate"])
+    validation_args = {
+        "skip_unreadable": bool(data.get("skip_unreadable", True)),
+        "pt_default_sample_rate": data["pt_default_sample_rate"],
+        "segment_seconds": data["segment_seconds"],
+        "max_track_seconds": data.get("max_track_seconds"),
+    }
+    mtg, invalid = validate_audio(mtg, **validation_args)
     external = []
     if data["split_mode"] == "external":
-        external, external_excluded = discover_tracks(
-            dataset_root / data["external_audio"], dataset_root / data["external_keys"], "external")
+        print(f"Independent GiantSteps Key test audio: {external_audio}")
+        external, external_excluded = discover_tracks(external_audio, external_keys, "external")
         excluded.extend(external_excluded)
-        external, external_invalid = validate_audio(
-            external, bool(data.get("skip_unreadable", True)), data["pt_default_sample_rate"])
+        external, external_invalid = validate_audio(external, **validation_args)
         invalid.extend(external_invalid)
     partitions, omitted = partition_tracks(mtg, external, data, int(config["seed"]))
     omitted = excluded + omitted

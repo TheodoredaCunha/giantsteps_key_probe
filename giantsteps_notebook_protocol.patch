@@ -1,0 +1,619 @@
+--- a/config.yaml
++++ b/config.yaml
+@@ -7,7 +7,7 @@
+   mtg_keys: key             # Directory of matching .key annotations
+   external_audio: giantsteps_key  # Standalone GiantSteps Key test audio or .pt
+   external_keys: giantsteps_key/annotations/key # Optional for embedded PT labels
+-  split_mode: mtg_holdout   # mtg_holdout or external
++  split_mode: external      # Notebook protocol; mtg_holdout remains optional
+   train_fraction: 0.70
+   valid_fraction: 0.15
+   test_fraction: 0.15
+@@ -46,7 +46,7 @@
+   standardize: true         # Fit feature statistics on train only, as in your notebook
+ 
+ metrics:
+-  allow_descending_fifths: true # Symmetric MIREX-style score; false matches old notebook default
++  allow_descending_fifths: false # Notebook mir_eval convention; true enables symmetric fifths
+ 
+ results:
+   root: training_results
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -11,3 +11,4 @@
+ PyYAML>=6.0
+ 
+ encodec>=0.1.1
++mir_eval>=0.8.2
+--- a/src/keys.py
++++ b/src/keys.py
+@@ -27,26 +27,22 @@
+     return f"{TONICS[tonic]} {'major' if mode in ('maj', 'major') else 'minor'}"
+ 
+ 
+-def relationship(reference, estimate, allow_descending_fifths=True):
+-    """Return relation and score using fixed numeric classes (major, then minor)."""
++def relationship(reference, estimate, allow_descending_fifths=False):
++    """Use the notebook's mir_eval weighted score and expose its relation."""
++    from mir_eval.key import weighted_score
++
+     ref, est = int(reference), int(estimate)
+-    if not (0 <= ref < 24 and 0 <= est < 24):
++    if not (0 <= ref < len(KEYS) and 0 <= est < len(KEYS)):
+         raise ValueError("Key indices must be in [0, 23].")
+-    rt, et = ref % 12, est % 12
+-    rm, em = ref // 12, est // 12
+-    interval = (et - rt) % 12
+-    if ref == est:
+-        return "correct", 1.0
+-    if rm == em and (interval == 7 or (allow_descending_fifths and interval == 5)):
+-        return "fifth", 0.5
+-    if rm != em and ((rm == 0 and interval == 9) or (rm == 1 and interval == 3)):
+-        return "relative", 0.3
+-    if rm != em and interval == 0:
+-        return "parallel", 0.2
+-    return "other", 0.0
++    # Explicit flag prevents library-version defaults changing the protocol.
++    score = float(weighted_score(KEYS[ref].lower(), KEYS[est].lower(),
++                                 allow_descending_fifths=allow_descending_fifths))
++    relation = {1.0: "correct", 0.5: "fifth", 0.3: "relative",
++                0.2: "parallel", 0.0: "other"}[score]
++    return relation, score
+ 
+ 
+-def weighted_accuracy(references, estimates, allow_descending_fifths=True):
++def weighted_accuracy(references, estimates, allow_descending_fifths=False):
+     if len(references) != len(estimates) or not len(references):
+         raise ValueError("Expected nonempty, aligned key sequences.")
+     return float(np.mean([relationship(r, e, allow_descending_fifths)[1]
+--- a/src/splits.py
++++ b/src/splits.py
+@@ -2,10 +2,12 @@
+ import csv
+ from dataclasses import dataclass
+ from pathlib import Path
+-from collections import defaultdict
++from collections import Counter, defaultdict
+ import random
+ import pickle
+ import warnings
++
++from sklearn.model_selection import train_test_split
+ 
+ from .keys import KEYS, normalize_key
+ 
+@@ -29,6 +31,33 @@
+     return name
+ 
+ 
++def resolve_dataset_dirs(root, settings):
++    """Preserve explicit paths; recognize the notebook's two folder layouts."""
++    root = Path(root)
++    audio = root / settings["mtg_audio"]
++    keys = root / settings["mtg_keys"]
++    test_audio = root / settings["external_audio"]
++    test_keys = root / settings["external_keys"]
++    if not audio.is_dir() and settings["mtg_audio"] == "audio_pt":
++        parents = [root, root / "Giantsteps MTG", root / "GiantSteps MTG",
++                   root / "giantsteps_mtg", root / "giantsteps-mtg-key-dataset"]
++        candidates = [folder / name for folder in parents for name in ("audio_pt", "audio")]
++        audio = next((path for path in candidates if path.is_dir()), audio)
++    if not keys.is_dir() and settings["mtg_keys"] == "key":
++        candidates = [audio.parent / "key", audio.parent / "annotations" / "key",
++                      root / "annotations" / "key"]
++        keys = next((path for path in candidates if path.is_dir()), keys)
++    if not test_audio.is_dir() and settings["external_audio"] == "giantsteps_key":
++        candidates = [root / "GiantstepsKey", root / "GiantStepsKey", root / "GiantSteps Key",
++                      root / "giantsteps-key-dataset"]
++        test_audio = next((path for path in candidates if path.is_dir()), test_audio)
++    if not test_keys.is_dir() and settings["external_keys"] == "giantsteps_key/annotations/key":
++        candidates = [test_audio / "annotations" / "key", test_audio / "key",
++                      test_audio.parent / "annotations" / "key"]
++        test_keys = next((path for path in candidates if path.is_dir()), test_keys)
++    return audio, keys, test_audio, test_keys
++
++
+ def discover_tracks(audio_dir, key_dir, source):
+     audio_dir, key_dir = Path(audio_dir), Path(key_dir) if key_dir else None
+     if not audio_dir.is_dir():
+@@ -36,29 +65,46 @@
+     files = sorted(p for p in audio_dir.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS)
+     if not files:
+         raise ValueError(f"No supported audio files in {audio_dir}")
++    # The notebook loads .pt waveform files. Keep raw audio as a fallback.
++    pt_files = [p for p in files if p.suffix.lower() == ".pt"]
++    ignored = [p for p in files if p.suffix.lower() != ".pt"] if pt_files else []
++    files = pt_files or files
++    if source == "mtg" and (key_dir is None or not key_dir.is_dir()):
++        raise FileNotFoundError(f"Missing MTG key annotation folder: {key_dir}")
+     annotation_index = defaultdict(list)
+     if key_dir and key_dir.is_dir():
+         for path in sorted(key_dir.rglob("*.key")):
+             annotation_index[canonical_id(path.name)].append(path)
+-    tracks, excluded, seen = [], [], set()
++    tracks, seen = [], set()
++    excluded = [{"track": str(p.relative_to(audio_dir)), "source": source,
++                 "reason": "Raw audio ignored because waveform PT files are present"}
++                for p in ignored]
+     for path in files:
+         identity = canonical_id(path.name)
+         raw_key = None
+         candidates = annotation_index[identity]
+         try:
+-            if len(candidates) > 1:
+-                raise ValueError("Multiple matching .key annotations")
+-            if candidates:
+-                raw_key = candidates[0].read_text(encoding="utf-8-sig")
+-            elif path.suffix.lower() == ".pt":
+-                # Notebook external-test tensors store key and track_id internally.
++            if source == "external" and path.suffix.lower() == ".pt":
++                # In the notebook, the test tensor itself carries the ground truth.
+                 import torch
+                 sample = torch.load(path, map_location="cpu", weights_only=True)
+-                if isinstance(sample, dict):
+-                    raw_key = sample.get("key")
+-                    if sample.get("track_id") is not None:
+-                        identity = canonical_id(sample["track_id"])
++                if not isinstance(sample, dict):
++                    raise ValueError("External PT must contain waveform, sr, key and optional track_id")
++                raw_key = sample.get("key")
++                if sample.get("track_id") is not None:
++                    identity = canonical_id(sample["track_id"])
+                 del sample
++            else:
++                # MTG: match <filename>.key first, then normalized ID for raw audio.
++                exact = [candidate for candidate in candidates
++                         if candidate.name.lower() == f"{path.stem.lower()}.key"]
++                matches = exact or candidates
++                if len(matches) > 1:
++                    raise ValueError("Multiple matching .key annotations")
++                if matches:
++                    raw_key = matches[0].read_text(encoding="utf-8-sig")
++                else:
++                    raise ValueError("Missing corresponding .key annotation")
+             key = normalize_key(raw_key)
+             if key is None:
+                 raise ValueError("Missing, ambiguous, or unsupported key label")
+@@ -115,8 +161,23 @@
+         omitted = [{"track": t.track_id, "reason": "Recording also present in external test"}
+                    for t in overlapping]
+         mtg = [t for t in mtg if t not in overlapping]
+-        parts = _split_classes(mtg, float(settings["external_valid_fraction"]), 0.0, seed)
+-        parts["test"] = external
++        # Notebook: remove classes with fewer than two tracks, then sklearn
++        # train_test_split(test_size=0.2, random_state=42, stratify=y).
++        counts = Counter(t.label for t in mtg)
++        rare = [t for t in mtg if counts[t.label] < 2]
++        omitted.extend({"track": t.track_id, "reason": "MTG key has fewer than two tracks"}
++                       for t in rare)
++        mtg = sorted((t for t in mtg if counts[t.label] >= 2),
++                     key=lambda t: t.track_id)
++        if not mtg:
++            raise ValueError("No MTG tracks remain after rare-class filtering.")
++        # Stratify on normalized key strings, equivalent to the notebook's
++        # alphabetical LabelEncoder, while retaining the project's fixed 24 IDs.
++        train, valid = train_test_split(
++            mtg, test_size=float(settings["external_valid_fraction"]),
++            random_state=int(seed), stratify=[KEYS[t.label].lower() for t in mtg],
++        )
++        parts = {"train": train, "valid": valid, "test": external}
+     elif mode == "mtg_holdout":
+         fractions = [float(settings[k]) for k in ("train_fraction", "valid_fraction", "test_fraction")]
+         if min(fractions) <= 0 or abs(sum(fractions)-1) > 1e-8:
+--- a/src/dataset.py
++++ b/src/dataset.py
+@@ -7,18 +7,22 @@
+ from tqdm.auto import tqdm
+ 
+ 
+-def load_audio(path, pt_default_sample_rate=24000):
++def load_audio(path, pt_default_sample_rate=24000, source="mtg"):
+     if path.suffix.lower() == ".pt":
+         # Load only tensors and safe primitive metadata; never execute arbitrary pickles.
+         sample = torch.load(path, map_location="cpu", weights_only=True)
+         if isinstance(sample, dict):
+-            wave = sample.get("audio")
++            wave = sample.get("waveform") if source == "external" else sample.get("audio")
+             if wave is None:
+-                wave = sample.get("waveform")
+-            sr = sample.get("sr", sample.get("sample_rate"))
++                wave = sample.get("audio") if source == "external" else sample.get("waveform")
++            sr = sample.get("sr")
++            if sr is None:
++                sr = sample.get("sample_rate")
+         else:
+             wave, sr = sample, None
+         if sr is None:
++            if source == "external":
++                raise ValueError("External test PT is missing its sample rate (sr).")
+             sr = pt_default_sample_rate
+             warnings.warn(f"{path.name}: no sample rate; using configured {sr} Hz.")
+         if not torch.is_tensor(wave):
+@@ -54,11 +58,17 @@
+     return wave, sr
+ 
+ 
+-def validate_audio(tracks, skip_unreadable=True, pt_default_sample_rate=24000):
++def validate_audio(tracks, skip_unreadable=True, pt_default_sample_rate=24000,
++                   segment_seconds=10.0, max_track_seconds=None):
+     valid, invalid = [], []
+     for track in tqdm(tracks, desc="Checking audio"):
+         try:
+-            wave, sr = load_audio(track.path, pt_default_sample_rate)
++            wave, sr = load_audio(track.path, pt_default_sample_rate, track.source)
++            duration = wave.numel() / sr
++            if max_track_seconds is not None:
++                duration = min(duration, float(max_track_seconds))
++            if duration < float(segment_seconds) / 2:
++                raise ValueError("No usable clip: track shorter than half a segment")
+             del wave
+             valid.append(track)
+         except Exception as exc:
+@@ -70,17 +80,19 @@
+ 
+ 
+ def segment_audio(waveform, segment_samples):
+-    """Non-overlapping windows; keep padded short tracks or a >= half-window tail."""
++    """Non-overlapping windows; discard any clip shorter than half a window."""
+     if waveform.numel() == 0:
+         raise ValueError("Empty waveform")
+     frames = []
+     for start in range(0, waveform.numel(), segment_samples):
+         part = waveform[start:start + segment_samples]
+         if part.numel() < segment_samples:
+-            if frames and part.numel() < segment_samples / 2:
++            if part.numel() < segment_samples / 2:
+                 break
+             part = torch.nn.functional.pad(part, (0, segment_samples - part.numel()))
+         frames.append(part)
++    if not frames:
++        raise ValueError("No usable clips extracted from track")
+     return torch.stack(frames).unsqueeze(1)
+ 
+ 
+@@ -104,7 +116,7 @@
+ 
+     def __getitem__(self, index):
+         item = self.tracks[index]
+-        wave, sr = load_audio(item.path, self.pt_default_sample_rate)
++        wave, sr = load_audio(item.path, self.pt_default_sample_rate, item.source)
+         if sr != self.sample_rate:
+             if sr not in self.resamplers:
+                 self.resamplers[sr] = torchaudio.transforms.Resample(sr, self.sample_rate)
+--- a/src/main.py
++++ b/src/main.py
+@@ -56,9 +56,10 @@
+ def main():
+     args = parse_args()
+     import torch
++    from mir_eval.key import weighted_score  # Ensure the notebook metric is installed.
+     from torch.utils.data import DataLoader
+     from .dataset import GiantStepsDataset, collate_tracks, validate_audio
+-    from .splits import discover_tracks, partition_tracks
++    from .splits import discover_tracks, partition_tracks, resolve_dataset_dirs
+     from .keys import KEYS
+     from .features import extract_split, build_features
+     from .models import load_musicconrec
+@@ -101,25 +102,22 @@
+         raise ValueError("For the standard three experiments use --variant both --probe both. "
+                          "A reconstruction-only model may not expose projected embeddings.")
+ 
+-    mtg_audio = dataset_root / data["mtg_audio"]
+-    mtg_keys = dataset_root / data["mtg_keys"]
+-    # Convenient fallback for original raw-audio layout.
+-    if not mtg_audio.is_dir() and data["mtg_audio"] == "audio_pt":
+-        if (dataset_root / "audio").is_dir():
+-            mtg_audio = dataset_root / "audio"
+-    if not mtg_keys.is_dir() and data["mtg_keys"] == "key":
+-        if (dataset_root / "annotations" / "key").is_dir():
+-            mtg_keys = dataset_root / "annotations" / "key"
++    mtg_audio, mtg_keys, external_audio, external_keys = resolve_dataset_dirs(dataset_root, data)
++    print(f"MTG audio: {mtg_audio} | annotations: {mtg_keys}")
+     mtg, excluded = discover_tracks(mtg_audio, mtg_keys, "mtg")
+-    mtg, invalid = validate_audio(mtg, bool(data.get("skip_unreadable", True)),
+-                                  data["pt_default_sample_rate"])
++    validation_args = {
++        "skip_unreadable": bool(data.get("skip_unreadable", True)),
++        "pt_default_sample_rate": data["pt_default_sample_rate"],
++        "segment_seconds": data["segment_seconds"],
++        "max_track_seconds": data.get("max_track_seconds"),
++    }
++    mtg, invalid = validate_audio(mtg, **validation_args)
+     external = []
+     if data["split_mode"] == "external":
+-        external, external_excluded = discover_tracks(
+-            dataset_root / data["external_audio"], dataset_root / data["external_keys"], "external")
++        print(f"Independent GiantSteps Key test audio: {external_audio}")
++        external, external_excluded = discover_tracks(external_audio, external_keys, "external")
+         excluded.extend(external_excluded)
+-        external, external_invalid = validate_audio(
+-            external, bool(data.get("skip_unreadable", True)), data["pt_default_sample_rate"])
++        external, external_invalid = validate_audio(external, **validation_args)
+         invalid.extend(external_invalid)
+     partitions, omitted = partition_tracks(mtg, external, data, int(config["seed"]))
+     omitted = excluded + omitted
+--- a/src/features.py
++++ b/src/features.py
+@@ -59,7 +59,7 @@
+         fingerprint.append([str(track.path), track.track_id, track.label,
+                             stat.st_size, stat.st_mtime_ns])
+     identity = {
+-        "schema": "giantsteps-track-mean-v1",
++        "schema": "giantsteps-track-mean-notebook-v2",
+         "model": settings["model_id"], "subfolder": subfolder, "revision": revision,
+         "tracks": fingerprint, "sample_rate": dataset.sample_rate,
+         "pt_default_sample_rate": dataset.pt_default_sample_rate,
+--- a/src/reporting.py
++++ b/src/reporting.py
+@@ -81,7 +81,7 @@
+                                    target_names=report_names, zero_division=0)
+     stats = classification_report(y_true, y_pred, labels=report_ids,
+                                   target_names=report_names, zero_division=0, output_dict=True)
+-    symmetric = bool(metadata.get("allow_descending_fifths", True))
++    symmetric = bool(metadata.get("allow_descending_fifths", False))
+     relations = [relationship(a, b, symmetric) for a, b in zip(y_true, y_pred)]
+     counts = {name: sum(rel == name for rel, _ in relations)
+               for name in ("correct", "fifth", "relative", "parallel", "other")}
+--- a/README.md
++++ b/README.md
+@@ -48,6 +48,12 @@
+ or `dataset/annotations/key/`. File matching ignores recognized extensions
+ and .LOFI/.HIFI suffixes. If another wrapper directory is used, change
+ `dataset.root`, `mtg_audio`, and `mtg_keys` in config.yaml.
++Notebook-style folders `dataset/Giantsteps MTG/audio_pt/`,
++`dataset/Giantsteps MTG/key/`, and `dataset/GiantstepsKey/` are auto-detected
++when the default paths are not present. When both .pt and raw audio exist in
++the same configured audio directory, only .pt waveforms are used, as in the notebook.
++MTG labels come from matching .key files; external test PT labels come only
++from their embedded key metadata.
+ Raw WAV/FLAC/MP3 support depends on your machine's installed audio decoders;
+ convert unsupported encodings to WAV if necessary.
+ 
+@@ -113,17 +119,11 @@
+ 
+ ## 4. Evaluation protocols
+ 
+-**Default: MTG holdout.** Deterministic class-stratified track-level
+-70% train, 15% validation, 15% test (approximate after class-wise rounding).
+-Classes with only one song are retained for training; two-song classes
+-allocate a train and validation song. Classes with at least three
+-songs are represented in all three sets. Tracks, not individual clips,
+-are assigned to splits. This is not an artist-disjoint split.
+-
+-**Independent test (notebook-compatible):** Supply GiantSteps Key separately
+-from MTG. It may be the notebook's `GiantstepsKey/*.pt` files, containing
+-`waveform`, `sr`, `key`, optionally `track_id`. Alternatively use
+-original audio with .key files. Default path:
++**Default: notebook-compatible independent test.** Supply GiantSteps Key
++separately from MTG. It may be the notebook's `GiantstepsKey/*.pt` files,
++containing `waveform`, `sr`, `key` and optionally `track_id`. Alternatively use
++original audio with .key files. The default path or notebook folder names
++are accepted:
+ 
+ ```text
+ dataset/
+@@ -136,11 +136,21 @@
+ python3 train.py --variant both --probe both --split external
+ ```
+ 
+-MTG is split approximately 80/20 into train and validation. The external
+-dataset is used exclusively for testing; matching recording IDs or identical
+-file paths are excluded from MTG. This check does not detect differently
+-named copies or artist overlap. All compared variants use the exact same
+-split manifest.
++MTG is filtered to keys with at least two usable tracks, then partitioned
++with scikit-learn `train_test_split(test_size=0.2, random_state=42,
++stratify=key_labels)`. The separate GiantSteps Key dataset is used
++exclusively for testing. Matching recording IDs or identical file paths
++are excluded from MTG before counting rare classes and splitting.
++The project sorts recordings before splitting for reproducibility; exact
++membership may differ from the notebook's unspecified glob order.
++The fixed 24-key label mapping and overlap protection are retained.
++The overlap check does not detect differently named copies or artist overlap.
++All compared variants use the exact same split manifest.
++
++**Optional MTG-only holdout:** if the independent test dataset is unavailable,
++use `python3 train.py --variant both --probe both --split mtg_holdout`.
++This retains the approximate stratified 70/15/15 track-level split and
++is distinct from the notebook evaluation protocol.
+ 
+ **No test-set model selection.** The original notebook used its test
+ loader inside a learning-rate loop. This project fixes that: each probe's
+@@ -157,8 +167,9 @@
+ non-overlapping 10-second segments, following the notebook. Segments
+ are encoded with the frozen MusicConRec model. The audio embeddings
+ (and projected embeddings, when needed) are averaged separately across the
+-track. A partial tail of at least half a clip is zero-padded, shorter tails
+-are dropped; a very short track is padded into a single clip.
++track. A partial tail of at least half a clip is zero-padded, shorter clips
++are dropped. A track shorter than half a clip is excluded during audio
++validation, as in the notebook.
+ 
+ Each track gets a single 128-D or concatenated 256-D vector. The standardizer,
+ enabled by default, is fit **only on training vectors** per probe (zero
+@@ -173,6 +184,8 @@
+ `dataset.num_workers` on CUDA/shared-memory errors.
+ 
+ Raw pooled embeddings are cached under training_results/feature_cache.
++The cache schema is updated for the notebook-compatible clip policy,
++so earlier feature caches are preserved on disk but not reused.
+ The cache key includes sample-rate fallback, audio file size/mtime, track
+ labels, clip settings, checkpoint variant/revision and embedding keys.
+ Use --no-cache after replacing weights or audio in place, and pin
+@@ -222,10 +235,11 @@
+ - Music-theoretic weighted key score, following MIREX/mir_eval conventions:
+   exact 1.0; same-mode perfect fifth 0.5; relative major/minor 0.3;
+   parallel major/minor 0.2; other 0.0. The score is a mean over test tracks,
+-  distinct from class-frequency-weighted F1. Both ascending and descending
+-  fifths count by default (symmetric MIREX convention).
+-  Set `metrics.allow_descending_fifths: false` to reproduce the earlier
+-  notebook's historical ascending-only convention.
++  distinct from class-frequency-weighted F1. The project calls `mir_eval.key.weighted_score` directly in validation and
++  test reporting, using `allow_descending_fifths=False` by default to match
++  the notebook (a perfect fifth above counts, a fifth below does not).
++  Set `metrics.allow_descending_fifths: true` only if you want the
++  alternative symmetric scoring protocol.
+ - Key-relation counts and per-key classification metrics.
+ - The comparison summary includes exact and weighted test key scores for
+   all experiments, using the same partition and scoring convention.
+--- a/dataset/README.md
++++ b/dataset/README.md
+@@ -22,7 +22,7 @@
+ Original WAV/MP3 audio is also supported in `audio/`, with .key annotations
+ in `key/` or `annotations/key/`. Set paths in config.yaml if needed.
+ 
+-For independent testing (optional), add GiantSteps Key (not MTG):
++For the default notebook evaluation, add the independent GiantSteps Key (not MTG) test set:
+ ```text
+ dataset/
+ └── giantsteps_key/
+@@ -31,6 +31,11 @@
+ ```
+ Alternatively, original audio can be placed in giantsteps_key/audio/ with
+ annotations in giantsteps_key/annotations/key/. The external audio directory
+-is searched recursively. Use --split external to enable this protocol.
++is searched recursively. The notebook layout dataset/Giantsteps MTG/
++(audio_pt/ and key/) plus dataset/GiantstepsKey/ is also detected.
++Use --split mtg_holdout for the optional MTG-only test instead.
++External PT keys and track IDs come from embedded metadata; MTG keys
++come from matching .key sidecars. Valid PT sample-rate metadata is
++required for independent PT test files.
+ 
+ No audio, labels or checkpoints are included.
+--- a/tests/test_keys_splits_reporting.py
++++ b/tests/test_keys_splits_reporting.py
+@@ -1,3 +1,4 @@
++import importlib.util
+ import json
+ from pathlib import Path
+ import tempfile
+@@ -5,12 +6,24 @@
+ 
+ import numpy as np
+ from src.keys import KEYS, normalize_key, relationship, weighted_accuracy
+-from src.splits import discover_tracks, partition_tracks, save_manifest, Track
++from src.splits import discover_tracks, partition_tracks, save_manifest, Track, resolve_dataset_dirs
+ from src.reporting import save_results
+ from src.main import prepare_run_dir, save_summary, select_modes
+ 
+ 
+ class KeysTest(unittest.TestCase):
++    def test_metric_library_call_contract(self):
++        import sys
++        from types import ModuleType
++        from unittest.mock import patch, Mock
++        module = ModuleType("mir_eval.key")
++        module.weighted_score = Mock(return_value=0.5)
++        with patch.dict(sys.modules, {"mir_eval.key": module}):
++            self.assertEqual(relationship(KEYS.index("C major"), KEYS.index("G major")),
++                             ("fifth", 0.5))
++            module.weighted_score.assert_called_once_with(
++                "c major", "g major", allow_descending_fifths=False)
++
+     def test_normalization(self):
+         self.assertEqual(len(KEYS), 24)
+         self.assertEqual(normalize_key(" Db:MINOR\t0.8 "), "C# minor")
+@@ -21,6 +34,7 @@
+             self.assertIsNone(normalize_key(value))
+         self.assertEqual(len(set(KEYS)), 24)
+ 
++    @unittest.skipUnless(importlib.util.find_spec("mir_eval"), "Install mir_eval to validate weighted scoring.")
+     def test_weighted_key_relationships(self):
+         c = KEYS.index("C major")
+         for name, relation, score in (("C major", "correct", 1.0),
+@@ -29,8 +43,8 @@
+                                       ("A minor", "relative", 0.3),
+                                       ("C minor", "parallel", 0.2),
+                                       ("D major", "other", 0.0)):
+-            self.assertEqual(relationship(c, KEYS.index(name)), (relation, score))
+-        self.assertEqual(relationship(c, KEYS.index("F major"), False), ("other", 0.0))
++            self.assertEqual(relationship(c, KEYS.index(name), True), (relation, score))
++        self.assertEqual(relationship(c, KEYS.index("F major")), ("other", 0.0))
+         self.assertAlmostEqual(weighted_accuracy([c,c], [c,KEYS.index("A minor")]), .65)
+ 
+ 
+@@ -73,7 +87,64 @@
+             self.assertEqual(select_modes("with_chord_beat","both"),["audio","audio_projected"])
+ 
+ 
++    def test_notebook_label_sources(self):
++        import sys
++        from types import ModuleType
++        from unittest.mock import Mock, patch
++        with tempfile.TemporaryDirectory() as temp:
++            root = Path(temp)
++            audio, keys = root / "audio_pt", root / "key"
++            audio.mkdir(); keys.mkdir()
++            (audio / "111.pt").touch()
++            (audio / "111.wav").touch()
++            (keys / "111.key").write_text("D minor\t0.9")
++            fake = ModuleType("torch")
++            fake.load = Mock(return_value={"key":"Db major", "track_id":222})
++            with patch.dict(sys.modules, {"torch":fake}):
++                mtg, excluded = discover_tracks(audio,keys,"mtg")
++                self.assertEqual(mtg[0].label,KEYS.index("D minor"))
++                self.assertEqual(mtg[0].recording_id,"111")
++                fake.load.assert_not_called()
++                self.assertEqual(len(excluded),1)
++                external, _ = discover_tracks(audio,keys,"external")
++                self.assertEqual(external[0].label,KEYS.index("C# major"))
++                self.assertEqual(external[0].recording_id,"222")
++                fake.load.assert_called_once_with(audio/"111.pt",map_location="cpu",weights_only=True)
++
++    def test_notebook_external_split(self):
++        from sklearn.model_selection import train_test_split
++        with tempfile.TemporaryDirectory() as temp:
++            root = Path(temp)
++            mtg_audio = root / "Giantsteps MTG" / "audio_pt"
++            mtg_keys = root / "Giantsteps MTG" / "key"
++            ext_audio = root / "GiantstepsKey"
++            for path in (mtg_audio, mtg_keys, ext_audio):
++                path.mkdir(parents=True, exist_ok=True)
++            settings = dict(mtg_audio="audio_pt", mtg_keys="key",
++                            external_audio="giantsteps_key",
++                            external_keys="giantsteps_key/annotations/key",
++                            split_mode="external", external_valid_fraction=.2)
++            a, k, e, _ = resolve_dataset_dirs(root, settings)
++            self.assertEqual((a,k,e),(mtg_audio,mtg_keys,ext_audio))
++            tracks = [Track(root/f"{i:04d}.pt", f"mtg/{i:04d}", i%3, str(i), "mtg")
++                      for i in range(60)]
++            # One rare key must be omitted before stratification.
++            tracks.append(Track(root/"rare.pt", "mtg/rare", 4, "rare", "mtg"))
++            external = [Track(root/"ext.pt", "external/ext", 1, "ext", "external")]
++            with self.assertWarns(UserWarning):
++                parts, omitted = partition_tracks(tracks, external, settings,42)
++            candidate = sorted(tracks[:-1],key=lambda row: row.track_id)
++            train, valid = train_test_split(candidate,test_size=.2,random_state=42,
++                                            stratify=[KEYS[row.label].lower() for row in candidate])
++            self.assertEqual(parts["train"],sorted(train,key=lambda row:row.track_id))
++            self.assertEqual(parts["valid"],sorted(valid,key=lambda row:row.track_id))
++            self.assertEqual(parts["test"],external)
++            self.assertEqual([len(parts["train"]),len(parts["valid"])],[48,12])
++            self.assertEqual(omitted,[{"track":"mtg/rare","reason":"MTG key has fewer than two tracks"}])
++
++
+ class ReportTest(unittest.TestCase):
++    @unittest.skipUnless(importlib.util.find_spec("mir_eval"), "Install mir_eval to validate weighted reporting.")
+     def test_24_key_report(self):
+         with tempfile.TemporaryDirectory() as temp:
+             root = Path(temp)
+--- a/tests/test_pipeline.py
++++ b/tests/test_pipeline.py
+@@ -5,7 +5,7 @@
+ import unittest
+ 
+ HAS_DEPS = all(importlib.util.find_spec(p) is not None
+-               for p in ("torch", "torchaudio", "soundfile", "tqdm"))
++               for p in ("torch", "torchaudio", "soundfile", "tqdm", "mir_eval"))
+ 
+ 
+ @unittest.skipUnless(HAS_DEPS, "Install PyTorch/audio dependencies to run synthetic training.")
+@@ -46,7 +46,7 @@
+                 wave, rate = load_audio(tracks[0].path)
+                 self.assertEqual(rate,8000)
+                 self.assertEqual(wave.shape,(320,))
+-                valid, invalid = validate_audio(tracks)
++                valid, invalid = validate_audio(tracks, segment_seconds=.02)
+                 self.assertEqual(len(valid),6)
+                 self.assertEqual(invalid,[])
+                 ds = GiantStepsDataset(tracks, sample_rate=8000, segment_seconds=.02)

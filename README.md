@@ -48,6 +48,12 @@ instead provide `dataset/audio/` with .key annotations in `dataset/key/`
 or `dataset/annotations/key/`. File matching ignores recognized extensions
 and .LOFI/.HIFI suffixes. If another wrapper directory is used, change
 `dataset.root`, `mtg_audio`, and `mtg_keys` in config.yaml.
+Notebook-style folders `dataset/Giantsteps MTG/audio_pt/`,
+`dataset/Giantsteps MTG/key/`, and `dataset/GiantstepsKey/` are auto-detected
+when the default paths are not present. When both .pt and raw audio exist in
+the same configured audio directory, only .pt waveforms are used, as in the notebook.
+MTG labels come from matching .key files; external test PT labels come only
+from their embedded key metadata.
 Raw WAV/FLAC/MP3 support depends on your machine's installed audio decoders;
 convert unsupported encodings to WAV if necessary.
 
@@ -113,17 +119,11 @@ your custom model uses a different name.
 
 ## 4. Evaluation protocols
 
-**Default: MTG holdout.** Deterministic class-stratified track-level
-70% train, 15% validation, 15% test (approximate after class-wise rounding).
-Classes with only one song are retained for training; two-song classes
-allocate a train and validation song. Classes with at least three
-songs are represented in all three sets. Tracks, not individual clips,
-are assigned to splits. This is not an artist-disjoint split.
-
-**Independent test (notebook-compatible):** Supply GiantSteps Key separately
-from MTG. It may be the notebook's `GiantstepsKey/*.pt` files, containing
-`waveform`, `sr`, `key`, optionally `track_id`. Alternatively use
-original audio with .key files. Default path:
+**Default: notebook-compatible independent test.** Supply GiantSteps Key
+separately from MTG. It may be the notebook's `GiantstepsKey/*.pt` files,
+containing `waveform`, `sr`, `key` and optionally `track_id`. Alternatively use
+original audio with .key files. The default path or notebook folder names
+are accepted:
 
 ```text
 dataset/
@@ -136,11 +136,21 @@ dataset/
 python3 train.py --variant both --probe both --split external
 ```
 
-MTG is split approximately 80/20 into train and validation. The external
-dataset is used exclusively for testing; matching recording IDs or identical
-file paths are excluded from MTG. This check does not detect differently
-named copies or artist overlap. All compared variants use the exact same
-split manifest.
+MTG is filtered to keys with at least two usable tracks, then partitioned
+with scikit-learn `train_test_split(test_size=0.2, random_state=42,
+stratify=key_labels)`. The separate GiantSteps Key dataset is used
+exclusively for testing. Matching recording IDs or identical file paths
+are excluded from MTG before counting rare classes and splitting.
+The project sorts recordings before splitting for reproducibility; exact
+membership may differ from the notebook's unspecified glob order.
+The fixed 24-key label mapping and overlap protection are retained.
+The overlap check does not detect differently named copies or artist overlap.
+All compared variants use the exact same split manifest.
+
+**Optional MTG-only holdout:** if the independent test dataset is unavailable,
+use `python3 train.py --variant both --probe both --split mtg_holdout`.
+This retains the approximate stratified 70/15/15 track-level split and
+is distinct from the notebook evaluation protocol.
 
 **No test-set model selection.** The original notebook used its test
 loader inside a learning-rate loop. This project fixes that: each probe's
@@ -157,8 +167,9 @@ The entire available track is resampled to mono 24 kHz and cut into
 non-overlapping 10-second segments, following the notebook. Segments
 are encoded with the frozen MusicConRec model. The audio embeddings
 (and projected embeddings, when needed) are averaged separately across the
-track. A partial tail of at least half a clip is zero-padded, shorter tails
-are dropped; a very short track is padded into a single clip.
+track. A partial tail of at least half a clip is zero-padded, shorter clips
+are dropped. A track shorter than half a clip is excluded during audio
+validation, as in the notebook.
 
 Each track gets a single 128-D or concatenated 256-D vector. The standardizer,
 enabled by default, is fit **only on training vectors** per probe (zero
@@ -173,6 +184,8 @@ Reduce `dataset.batch_size`, `dataset.track_batch_size`, or
 `dataset.num_workers` on CUDA/shared-memory errors.
 
 Raw pooled embeddings are cached under training_results/feature_cache.
+The cache schema is updated for the notebook-compatible clip policy,
+so earlier feature caches are preserved on disk but not reused.
 The cache key includes sample-rate fallback, audio file size/mtime, track
 labels, clip settings, checkpoint variant/revision and embedding keys.
 Use --no-cache after replacing weights or audio in place, and pin
@@ -222,10 +235,11 @@ prediction CSV records reference key, predicted key, relationship and score.
 - Music-theoretic weighted key score, following MIREX/mir_eval conventions:
   exact 1.0; same-mode perfect fifth 0.5; relative major/minor 0.3;
   parallel major/minor 0.2; other 0.0. The score is a mean over test tracks,
-  distinct from class-frequency-weighted F1. Both ascending and descending
-  fifths count by default (symmetric MIREX convention).
-  Set `metrics.allow_descending_fifths: false` to reproduce the earlier
-  notebook's historical ascending-only convention.
+  distinct from class-frequency-weighted F1. The project calls `mir_eval.key.weighted_score` directly in validation and
+  test reporting, using `allow_descending_fifths=False` by default to match
+  the notebook (a perfect fifth above counts, a fifth below does not).
+  Set `metrics.allow_descending_fifths: true` only if you want the
+  alternative symmetric scoring protocol.
 - Key-relation counts and per-key classification metrics.
 - The comparison summary includes exact and weighted test key scores for
   all experiments, using the same partition and scoring convention.

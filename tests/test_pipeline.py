@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 HAS_DEPS = all(importlib.util.find_spec(p) is not None
-               for p in ("torch", "torchaudio", "soundfile", "tqdm"))
+               for p in ("torch", "torchaudio", "soundfile", "tqdm", "mir_eval"))
 
 
 @unittest.skipUnless(HAS_DEPS, "Install PyTorch/audio dependencies to run synthetic training.")
@@ -46,7 +46,7 @@ class PipelineTest(unittest.TestCase):
                 wave, rate = load_audio(tracks[0].path)
                 self.assertEqual(rate,8000)
                 self.assertEqual(wave.shape,(320,))
-                valid, invalid = validate_audio(tracks)
+                valid, invalid = validate_audio(tracks, segment_seconds=.02)
                 self.assertEqual(len(valid),6)
                 self.assertEqual(invalid,[])
                 ds = GiantStepsDataset(tracks, sample_rate=8000, segment_seconds=.02)

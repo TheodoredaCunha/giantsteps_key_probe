@@ -7,7 +7,7 @@ dataset:
   mtg_keys: key             # Directory of matching .key annotations
   external_audio: giantsteps_key  # Standalone GiantSteps Key test audio or .pt
   external_keys: giantsteps_key/annotations/key # Optional for embedded PT labels
-  split_mode: mtg_holdout   # mtg_holdout or external
+  split_mode: external      # Notebook protocol; mtg_holdout remains optional
   train_fraction: 0.70
   valid_fraction: 0.15
   test_fraction: 0.15
@@ -46,7 +46,7 @@ probe:
   standardize: true         # Fit feature statistics on train only, as in your notebook
 
 metrics:
-  allow_descending_fifths: true # Symmetric MIREX-style score; false matches old notebook default
+  allow_descending_fifths: false # Notebook mir_eval convention; true enables symmetric fifths
 
 results:
   root: training_results

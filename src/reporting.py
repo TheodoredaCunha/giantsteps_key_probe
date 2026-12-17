@@ -81,7 +81,7 @@ def save_results(output_dir, history, test, metadata, offset, num_classes):
                                    target_names=report_names, zero_division=0)
     stats = classification_report(y_true, y_pred, labels=report_ids,
                                   target_names=report_names, zero_division=0, output_dict=True)
-    symmetric = bool(metadata.get("allow_descending_fifths", True))
+    symmetric = bool(metadata.get("allow_descending_fifths", False))
     relations = [relationship(a, b, symmetric) for a, b in zip(y_true, y_pred)]
     counts = {name: sum(rel == name for rel, _ in relations)
               for name in ("correct", "fifth", "relative", "parallel", "other")}
