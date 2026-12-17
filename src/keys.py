@@ -28,19 +28,34 @@ def normalize_key(raw):
 
 
 def relationship(reference, estimate, allow_descending_fifths=False):
-    """Use the notebook's mir_eval weighted score and expose its relation."""
     from mir_eval.key import weighted_score
 
     ref, est = int(reference), int(estimate)
+
     if not (0 <= ref < len(KEYS) and 0 <= est < len(KEYS)):
         raise ValueError("Key indices must be in [0, 23].")
-    # Explicit flag prevents library-version defaults changing the protocol.
-    score = float(weighted_score(KEYS[ref].lower(), KEYS[est].lower(),
-                                 allow_descending_fifths=allow_descending_fifths))
-    relation = {1.0: "correct", 0.5: "fifth", 0.3: "relative",
-                0.2: "parallel", 0.0: "other"}[score]
-    return relation, score
 
+    ref_key = KEYS[ref].lower()
+    est_key = KEYS[est].lower()
+
+    # Handle descending fifths explicitly for version compatibility.
+    same_mode = ref // 12 == est // 12
+    descending_fifth = (est - ref) % 12 == 5
+
+    if same_mode and descending_fifth:
+        score = 0.5 if allow_descending_fifths else 0.0
+    else:
+        score = float(weighted_score(ref_key, est_key))
+
+    relation = {
+        1.0: "correct",
+        0.5: "fifth",
+        0.3: "relative",
+        0.2: "parallel",
+        0.0: "other",
+    }[score]
+
+    return relation, score
 
 def weighted_accuracy(references, estimates, allow_descending_fifths=False):
     if len(references) != len(estimates) or not len(references):
