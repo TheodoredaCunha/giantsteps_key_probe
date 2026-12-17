@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 .env
 dataset/*.tar
+dataset/audio_pt/
+dataset/key/
 !dataset/.gitkeep
 !dataset/README.md
 training_results/*
