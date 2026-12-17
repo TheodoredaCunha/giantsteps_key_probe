@@ -3,9 +3,9 @@ device: auto
 
 dataset:
   root: dataset
-  mtg_audio: audio_pt       # Also supports raw audio; use audio for WAV/MP3 files
-  mtg_keys: key             # Directory of matching .key annotations
-  external_audio: giantsteps_key  # Standalone GiantSteps Key test audio or .pt
+  mtg_audio: Giantsteps MTG/audio_pt       # Also supports raw audio; use audio for WAV/MP3 files
+  mtg_keys: Giantsteps MTG/key             # Directory of matching .key annotations
+  external_audio: GiantstepsKey/GiantstepsKey  # Standalone GiantSteps Key test audio or .pt
   external_keys: giantsteps_key/annotations/key # Optional for embedded PT labels
   split_mode: external      # Notebook protocol; mtg_holdout remains optional
   train_fraction: 0.70
