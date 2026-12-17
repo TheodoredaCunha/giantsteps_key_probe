@@ -1,0 +1,53 @@
+seed: 42
+device: auto
+
+dataset:
+  root: dataset
+  mtg_audio: audio_pt       # Also supports raw audio; use audio for WAV/MP3 files
+  mtg_keys: key             # Directory of matching .key annotations
+  external_audio: giantsteps_key  # Standalone GiantSteps Key test audio or .pt
+  external_keys: giantsteps_key/annotations/key # Optional for embedded PT labels
+  split_mode: mtg_holdout   # mtg_holdout or external
+  train_fraction: 0.70
+  valid_fraction: 0.15
+  test_fraction: 0.15
+  external_valid_fraction: 0.20 # MTG train/validation ratio is 80/20 with external test
+  sample_rate: 24000
+  pt_default_sample_rate: 24000 # Used only if no sr/sample_rate metadata (warns)
+  segment_seconds: 10.0
+  max_track_seconds: null   # All available audio; set e.g. 120 for a cap
+  batch_size: 16            # Segment batch size; reduce if GPU memory runs out
+  track_batch_size: 2
+  num_workers: 2
+  skip_unreadable: true
+
+model:
+  model_id: theodoredc/MusicConRec
+  revision: null
+  experiment_variant: without_chord_beat
+  with_chord_beat_subfolder: with_chord_beat/stage2_best
+  without_chord_beat_subfolder: without_chord_beat/reconstruction_best
+  trust_remote_code: true
+  audio_embedding_key: audio_embedding
+  projected_embedding_key: projected_embedding
+  embedding_dim: 128
+  normalize_embeddings: false
+
+probe:
+  probe_inputs: audio
+  hidden_dim: 512
+  dropout: 0.2
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  epochs: 100
+  batch_size: 32
+  num_classes: 24
+  label_offset: 0
+  standardize: true         # Fit feature statistics on train only, as in your notebook
+
+metrics:
+  allow_descending_fifths: true # Symmetric MIREX-style score; false matches old notebook default
+
+results:
+  root: training_results
+  cache_features: true
