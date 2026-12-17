@@ -26,6 +26,32 @@ def normalize_key(raw):
     tonic = (NATURALS[note] + (1 if accidental == "#" else -1 if accidental == "b" else 0)) % 12
     return f"{TONICS[tonic]} {'major' if mode in ('maj', 'major') else 'minor'}"
 
+def normalize_external_key(raw):
+    if not isinstance(raw, str):
+        return None
+
+    key = raw.lower().strip()
+    key = (
+        key.replace("^", "")
+           .replace(":", " ")
+           .replace("_", "")
+    )
+
+    parts = key.split()
+
+    if not parts:
+        return None
+
+    tonic = parts[0]
+
+    if "major" in parts:
+        mode = "major"
+    elif "minor" in parts:
+        mode = "minor"
+    else:
+        return None
+
+    return normalize_key(f"{tonic} {mode}")
 
 def relationship(reference, estimate, allow_descending_fifths=False):
     from mir_eval.key import weighted_score

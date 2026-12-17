@@ -9,7 +9,7 @@ import warnings
 
 from sklearn.model_selection import train_test_split
 
-from .keys import KEYS, normalize_key
+from .keys import KEYS, normalize_key, normalize_external_key
 
 SPLITS = ("train", "valid", "test")
 AUDIO_EXTENSIONS = {".pt", ".wav", ".mp3", ".flac", ".ogg", ".au", ".m4a", ".aiff", ".aif"}
@@ -105,7 +105,10 @@ def discover_tracks(audio_dir, key_dir, source):
                     raw_key = matches[0].read_text(encoding="utf-8-sig")
                 else:
                     raise ValueError("Missing corresponding .key annotation")
-            key = normalize_key(raw_key)
+            if source == "external":
+                key = normalize_external_key(raw_key)
+            else:
+                key = normalize_key(raw_key)
             if key is None:
                 raise ValueError("Missing, ambiguous, or unsupported key label")
             if identity in seen:
