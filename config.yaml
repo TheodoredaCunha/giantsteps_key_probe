@@ -37,7 +37,7 @@ probe:
   probe_inputs: audio
   hidden_dim: 512
   dropout: 0.2
-  learning_rate: 1e-4
+  learning_rate: 5e-05
   weight_decay: 0.0001
   epochs: 100
   batch_size: 64
